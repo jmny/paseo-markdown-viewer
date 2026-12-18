@@ -5,6 +5,9 @@ import type { Block, Inline, ListItem } from "./markdown-parser";
 
 type Styles = ReturnType<typeof buildStyles>;
 
+// Each block is at least one native view; past this many the panel would freeze while drawing.
+const MAX_RENDERED_BLOCKS = 3_000;
+
 // Renders a parsed markdown block tree with React Native primitives only, so it works on
 // desktop, browser, and mobile and follows the active Paseo theme.
 export function MarkdownView({
@@ -17,11 +20,17 @@ export function MarkdownView({
   compact: boolean;
 }) {
   const styles = useMemo(() => buildStyles(theme, compact), [theme, compact]);
+  const shown = blocks.length > MAX_RENDERED_BLOCKS ? blocks.slice(0, MAX_RENDERED_BLOCKS) : blocks;
   return (
     <View style={styles.document}>
-      {blocks.map((block, index) => (
+      {shown.map((block, index) => (
         <BlockView key={index} block={block} styles={styles} />
       ))}
+      {shown.length < blocks.length ? (
+        <Text style={styles.truncated}>
+          Showing the first {MAX_RENDERED_BLOCKS} of {blocks.length} blocks. Open the file in an editor to see the rest.
+        </Text>
+      ) : null}
     </View>
   );
 }
@@ -220,5 +229,6 @@ function buildStyles(theme: PluginTheme, compact: boolean) {
     tableCell: { flex: 1, padding: 8, color: colors.foreground, fontSize: baseSize - 1 },
     tableHeaderCell: { fontWeight: "700" as const },
     rule: { height: 1, backgroundColor: colors.border, marginVertical: 4 },
+    truncated: { color: colors.foregroundMuted, fontSize: baseSize - 2, fontStyle: "italic" as const },
   };
 }

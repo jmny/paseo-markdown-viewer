@@ -22,35 +22,45 @@ export type Block =
   | { kind: "table"; header: Inline[][]; rows: Inline[][][] }
   | { kind: "rule" };
 
-type Step = { block: Block | null; rest: string[] };
+// The parser works on a cursor into one array of lines and pushes into result arrays, so a
+// document costs linear time and constant stack, whatever its size (files go up to 2 MB).
+type Step = { block: Block | null; next: number };
+
+// Block quotes nested deeper than this are shown as text: each level is a nested view to render.
+const MAX_QUOTE_DEPTH = 16;
+// Paragraphs, headings and cells longer than this are shown without inline formatting, so the
+// inline pattern's backtracking cannot stall the app on a pathological line.
+const MAX_INLINE_CHARS = 20_000;
 
 // ---------------------------------------------------------------------------
 // Document
 
 export function parseMarkdown(source: string): Block[] {
   const lines = source.replace(/\r\n?/g, "\n").split("\n");
-  const { frontmatter, body } = splitFrontmatter(lines);
-  const blocks = parseBlocks(body);
+  const { frontmatter, bodyStart } = splitFrontmatter(lines);
+  const blocks = parseBlocks(lines, bodyStart, 0);
   return frontmatter ? [frontmatter, ...blocks] : blocks;
 }
 
-function splitFrontmatter(lines: string[]): { frontmatter: Block | null; body: string[] } {
-  if (lines[0] !== "---") return { frontmatter: null, body: lines };
+function splitFrontmatter(lines: string[]): { frontmatter: Block | null; bodyStart: number } {
+  if (lines[0] !== "---") return { frontmatter: null, bodyStart: 0 };
   const end = lines.findIndex((line, index) => index > 0 && line === "---");
-  if (end === -1) return { frontmatter: null, body: lines };
-  return {
-    frontmatter: { kind: "frontmatter", lines: lines.slice(1, end) },
-    body: lines.slice(end + 1),
-  };
+  if (end === -1) return { frontmatter: null, bodyStart: 0 };
+  return { frontmatter: { kind: "frontmatter", lines: lines.slice(1, end) }, bodyStart: end + 1 };
 }
 
 // ---------------------------------------------------------------------------
 // Blocks
 
-function parseBlocks(lines: string[], acc: Block[] = []): Block[] {
-  if (lines.length === 0) return acc;
-  const { block, rest } = takeBlock(lines);
-  return parseBlocks(rest, block ? [...acc, block] : acc);
+function parseBlocks(lines: string[], start: number, depth: number): Block[] {
+  const blocks: Block[] = [];
+  let index = start;
+  while (index < lines.length) {
+    const { block, next } = takeBlock(lines, index, depth);
+    if (block) blocks.push(block);
+    index = next;
+  }
+  return blocks;
 }
 
 const patterns = {
@@ -65,46 +75,51 @@ const patterns = {
   tableSeparator: /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/,
 };
 
-function takeBlock(lines: string[]): Step {
-  const [first, ...rest] = lines;
-  if (patterns.blank.test(first)) return { block: null, rest };
-  if (patterns.fence.test(first)) return takeCode(first, rest);
-  if (patterns.heading.test(first)) return takeHeading(first, rest);
-  if (patterns.rule.test(first)) return { block: { kind: "rule" }, rest };
-  if (patterns.quote.test(first)) return takeQuote(lines);
-  if (patterns.listItem.test(first)) return takeList(lines);
-  if (patterns.tableRow.test(first) && patterns.tableSeparator.test(rest[0] ?? "")) {
-    return takeTable(lines);
+function takeBlock(lines: string[], index: number, depth: number): Step {
+  const first = lines[index];
+  if (patterns.blank.test(first)) return { block: null, next: index + 1 };
+  if (patterns.fence.test(first)) return takeCode(lines, index);
+  if (patterns.heading.test(first)) return takeHeading(first, index);
+  if (patterns.rule.test(first)) return { block: { kind: "rule" }, next: index + 1 };
+  if (patterns.quote.test(first)) return takeQuote(lines, index, depth);
+  if (patterns.listItem.test(first)) return takeList(lines, index);
+  if (patterns.tableRow.test(first) && patterns.tableSeparator.test(lines[index + 1] ?? "")) {
+    return takeTable(lines, index);
   }
-  return takeParagraph(lines);
+  return takeParagraph(lines, index);
 }
 
-function takeHeading(line: string, rest: string[]): Step {
+function takeHeading(line: string, index: number): Step {
   const [, hashes, text] = line.match(patterns.heading)!;
-  return { block: { kind: "heading", level: hashes.length, children: parseInlines(text) }, rest };
+  return { block: { kind: "heading", level: hashes.length, children: parseInlines(text) }, next: index + 1 };
 }
 
-function takeCode(opening: string, rest: string[]): Step {
-  const [, fence, language] = opening.match(patterns.fence)!;
-  const closing = rest.findIndex((line) => line.trim() === fence);
-  const body = closing === -1 ? rest : rest.slice(0, closing);
+function takeCode(lines: string[], index: number): Step {
+  const [, fence, language] = lines[index].match(patterns.fence)!;
+  const closing = findIndexFrom(lines, index + 1, (line) => line.trim() === fence);
+  const end = closing === -1 ? lines.length : closing;
   return {
-    block: { kind: "code", language, text: body.join("\n") },
-    rest: closing === -1 ? [] : rest.slice(closing + 1),
+    block: { kind: "code", language, text: lines.slice(index + 1, end).join("\n") },
+    next: closing === -1 ? lines.length : closing + 1,
   };
 }
 
-function takeQuote(lines: string[]): Step {
-  const quoted = takeWhile(lines, (line) => patterns.quote.test(line));
+function takeQuote(lines: string[], index: number, depth: number): Step {
+  const end = scanWhile(lines, index, (line) => patterns.quote.test(line));
+  const quoted = lines.slice(index, end);
+  // Too deep to nest further: keep the remaining markers as text.
+  if (depth >= MAX_QUOTE_DEPTH) {
+    return { block: { kind: "paragraph", children: [{ kind: "text", text: quoted.join(" ") }] }, next: end };
+  }
   const inner = quoted.map((line) => line.match(patterns.quote)![1]);
-  return { block: { kind: "quote", children: parseBlocks(inner) }, rest: lines.slice(quoted.length) };
+  return { block: { kind: "quote", children: parseBlocks(inner, 0, depth + 1) }, next: end };
 }
 
-function takeList(lines: string[]): Step {
-  const raw = takeWhile(lines, (line) => patterns.listItem.test(line));
-  const items = raw.map(parseListItem);
-  const ordered = /\d/.test(lines[0].match(patterns.listItem)![2]);
-  return { block: { kind: "list", ordered, items }, rest: lines.slice(raw.length) };
+function takeList(lines: string[], index: number): Step {
+  const end = scanWhile(lines, index, (line) => patterns.listItem.test(line));
+  const items = lines.slice(index, end).map(parseListItem);
+  const ordered = /\d/.test(lines[index].match(patterns.listItem)![2]);
+  return { block: { kind: "list", ordered, items }, next: end };
 }
 
 function parseListItem(line: string): ListItem {
@@ -115,13 +130,10 @@ function parseListItem(line: string): ListItem {
   return { depth: Math.floor(indent.replace(/\t/g, "  ").length / 2), checked, children: parseInlines(text) };
 }
 
-function takeTable(lines: string[]): Step {
-  const raw = takeWhile(lines, (line) => patterns.tableRow.test(line));
-  const [header, , ...rows] = raw.map(splitTableRow);
-  return {
-    block: { kind: "table", header, rows },
-    rest: lines.slice(raw.length),
-  };
+function takeTable(lines: string[], index: number): Step {
+  const end = scanWhile(lines, index, (line) => patterns.tableRow.test(line));
+  const [header, , ...rows] = lines.slice(index, end).map(splitTableRow);
+  return { block: { kind: "table", header, rows }, next: end };
 }
 
 const splitTableRow = (line: string): Inline[][] =>
@@ -131,9 +143,10 @@ const splitTableRow = (line: string): Inline[][] =>
     .split("|")
     .map((cell) => parseInlines(cell.trim()));
 
-function takeParagraph(lines: string[]): Step {
-  const text = takeWhile(lines, (line, index) => index === 0 || isParagraphContinuation(line));
-  return { block: { kind: "paragraph", children: parseInlines(text.join(" ")) }, rest: lines.slice(text.length) };
+function takeParagraph(lines: string[], index: number): Step {
+  const end = scanWhile(lines, index + 1, isParagraphContinuation);
+  const text = lines.slice(index, end).join(" ");
+  return { block: { kind: "paragraph", children: parseInlines(text) }, next: end };
 }
 
 const isParagraphContinuation = (line: string) =>
@@ -144,9 +157,16 @@ const isParagraphContinuation = (line: string) =>
   !patterns.quote.test(line) &&
   !patterns.listItem.test(line);
 
-function takeWhile<T>(items: T[], predicate: (item: T, index: number) => boolean): T[] {
-  const stop = items.findIndex((item, index) => !predicate(item, index));
-  return stop === -1 ? items : items.slice(0, stop);
+// The index of the first line from `start` that fails `predicate`, or the end of the lines.
+function scanWhile(lines: string[], start: number, predicate: (line: string) => boolean): number {
+  let index = start;
+  while (index < lines.length && predicate(lines[index])) index += 1;
+  return index;
+}
+
+function findIndexFrom(lines: string[], start: number, predicate: (line: string) => boolean): number {
+  for (let index = start; index < lines.length; index += 1) if (predicate(lines[index])) return index;
+  return -1;
 }
 
 // ---------------------------------------------------------------------------
@@ -156,15 +176,15 @@ const inlinePattern =
   /(`+)(.+?)\1|!\[([^\]]*)\]\([^)]*\)|\[\[([^\]|]+)(?:\|([^\]]+))?\]\]|\[([^\]]+)\]\(([^)\s]+)\)|\*\*(.+?)\*\*|__(.+?)__|\*([^*\s](?:[^*]*[^*\s])?)\*|_([^_\s](?:[^_]*[^_\s])?)_/g;
 
 export function parseInlines(text: string): Inline[] {
-  const matches = [...text.matchAll(inlinePattern)];
-  const { inlines, cursor } = matches.reduce(
-    (state, match) => ({
-      inlines: [...state.inlines, ...textBetween(text, state.cursor, match.index!), toInline(match)],
-      cursor: match.index! + match[0].length,
-    }),
-    { inlines: [] as Inline[], cursor: 0 },
-  );
-  return [...inlines, ...textBetween(text, cursor, text.length)];
+  if (text.length > MAX_INLINE_CHARS) return text ? [{ kind: "text", text }] : [];
+  const inlines: Inline[] = [];
+  let cursor = 0;
+  for (const match of text.matchAll(inlinePattern)) {
+    inlines.push(...textBetween(text, cursor, match.index!), toInline(match));
+    cursor = match.index! + match[0].length;
+  }
+  inlines.push(...textBetween(text, cursor, text.length));
+  return inlines;
 }
 
 const textBetween = (text: string, from: number, to: number): Inline[] =>
