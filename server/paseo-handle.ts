@@ -1,4 +1,9 @@
-import type { PaseoApi } from "@getpaseo/client";
+import type { PluginHandlerContext } from "@getpaseo/plugin/server";
+
+// The Paseo API as the SDK hands it to plugins. Paseo's plugin compiler resolves type imports
+// against the plugin's installed packages, and @getpaseo/client is not one, so take the type
+// from the SDK rather than importing it.
+export type PaseoApi = PluginHandlerContext["paseo"];
 
 // The daemon hands plugins a PaseoApi only inside hooks and RPC handlers, and the same handle is
 // valid for the life of the subprocess. Capture it from the first such call so background work

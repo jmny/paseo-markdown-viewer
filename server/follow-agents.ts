@@ -1,13 +1,17 @@
-import type { PaseoAgentTimelineEvent, PaseoApi } from "@getpaseo/client";
 import path from "node:path";
 import { OPEN_MARKDOWN_KIND, OPEN_MARKDOWN_VERSION } from "../shared/open-request";
-import { whenPaseo } from "./paseo-handle";
+import { type PaseoApi, whenPaseo } from "./paseo-handle";
 import { readFollowSettings } from "./settings-file";
 
 // Follow mode. The daemon listens to every live agent's timeline. When an agent completes a
 // write or edit of a markdown file, a row is appended to that agent's timeline naming the file;
 // the row's renderer in the app opens it in a tab. Paseo normalises tool calls across providers,
 // so this needs no knowledge of which agent implementation produced the edit.
+
+// One event of an agent's timeline, as the subscription delivers it.
+type PaseoAgentTimelineEvent = Parameters<
+  Parameters<ReturnType<PaseoApi["agents"]["ref"]>["timeline"]["subscribe"]>[0]
+>[0];
 
 const MARKDOWN_EXTENSIONS = new Set([".md", ".markdown", ".mdx"]);
 // Agents often touch one file several times in quick succession; the last edit wins.
